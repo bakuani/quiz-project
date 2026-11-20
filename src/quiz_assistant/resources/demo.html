@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="ru"><meta charset="utf-8"><title>AI Quiz Assistant — учебное демо</title>
+<style>
+body{font:18px system-ui,sans-serif;max-width:850px;margin:45px auto;background:#f4f7fa;color:#243949;padding:0 24px}
+h1{font-size:30px}fieldset{border:1px solid #b9cbd8;border-radius:12px;background:white;margin:30px 0;padding:24px}
+legend{font-weight:600;padding:0 8px}label{display:block;padding:10px;border-radius:6px}label:hover{background:#eef5f9}
+input,textarea,select{font:inherit}textarea{width:95%;min-height:110px}small{color:#586e7d}button{padding:10px}
+</style>
+<h1>Учебная площадка</h1>
+<p>Запустите помощник в DEMO. Наведите мышь на вопрос и нажмите <b>NumPad 1</b> (NumLock включён).
+Синий контур — анализ завершён. Зелёный — вариант выбран моделью.</p>
+<p>Если область не определена, отметьте её противоположные углы <b>Ctrl+Shift+F8</b> и <b>Ctrl+Shift+F9</b>.
+Для текста: анализ → щелчок в поле → NumPad 2 → Ctrl+Shift+V, затем отпустите клавиши.</p>
+<fieldset role="group" aria-labelledby="q1"><legend id="q1">DEMO-SINGLE · Столица Франции?</legend>
+<label><input type="radio" name="capital" aria-label="Берлин"> Берлин</label>
+<label><input type="radio" name="capital" aria-label="Париж"> Париж</label>
+<label><input type="radio" name="capital" aria-label="Рим"> Рим</label></fieldset>
+<fieldset role="group" aria-labelledby="q2"><legend id="q2">DEMO-MULTI · Выберите все простые числа</legend>
+<label><input type="checkbox" aria-label="2"> 2</label>
+<label><input type="checkbox" aria-label="3"> 3</label>
+<label><input type="checkbox" aria-label="4"> 4</label>
+<label><input type="checkbox" aria-label="5"> 5</label></fieldset>
+<fieldset role="group" aria-labelledby="q3"><legend id="q3">DEMO-TEXT · Объясните назначение HTTP</legend>
+<textarea aria-label="Ответ о HTTP" placeholder="Здесь можно вставить и отредактировать ответ"></textarea></fieldset>
+<fieldset role="group" aria-labelledby="q4"><legend id="q4">DEMO-NUMERIC · Сколько будет 6 × 7?</legend>
+<input type="text" inputmode="numeric" aria-label="Числовой ответ"><p><small>Обычное текстовое поле с числовой клавиатурой: 42.</small></p></fieldset>
+<fieldset role="group" aria-labelledby="q5"><legend id="q5">DEMO-DROPDOWN · Выберите язык программирования</legend>
+<select aria-label="Язык программирования"><option>Выберите…</option><option>Python</option><option>HTML</option><option>CSS</option></select>
+<p><small>В закрытом списке координаты вариантов недоступны: ожидается NEEDS_REVIEW.</small></p></fieldset>
+<fieldset role="group" aria-labelledby="q6"><legend id="q6">DEMO-IMAGE · Какая фигура изображена?</legend>
+<svg role="img" aria-label="Синий треугольник" width="180" height="120" viewBox="0 0 180 120"><path d="M90 10L170 110H10Z" fill="#6b9eba"/></svg>
+<label><input type="radio" name="shape" aria-label="Круг"> Круг</label>
+<label><input type="radio" name="shape" aria-label="Треугольник"> Треугольник</label>
+<label><input type="radio" name="shape" aria-label="Квадрат"> Квадрат</label></fieldset>
+<p>Здесь нет отправки ответов и внешних ресурсов. Демо работает без интернета.</p>
+</html>

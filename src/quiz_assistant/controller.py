@@ -1,0 +1,468 @@
+import asyncio
+import concurrent.futures
+import threading
+import time
+from pathlib import Path
+
+from PySide6.QtCore import QMimeData, QObject, QTimer, QUrl, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+
+from . import win32
+from .automation import AutomationBroker, capture_image
+from .codex_client import analyze_codex
+from .config import api_key, save_settings
+from .hotkeys import Hotkeys
+from .llm import analyze, demo_answer
+from .mapping import hover_notice, map_answers
+from .models import Rect, Session, State
+from .overlay import CursorOverlay
+from .settings_ui import SettingsDialog
+
+
+class Runtime:
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever, name="analysis", daemon=True)
+        self.thread.start()
+        self.analysis_lock = asyncio.Lock()
+
+    def submit(self, coroutine):
+        return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+
+    def close(self):
+        async def cancel_all():
+            tasks = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        try:
+            self.submit(cancel_all()).result(timeout=6)
+        except (TimeoutError, concurrent.futures.CancelledError):
+            pass
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join(timeout=2)
+
+
+class Controller(QObject):
+    event = Signal(int, str, object)
+
+    def __init__(self, app, settings):
+        super().__init__()
+        self.app, self.settings = app, settings
+        self.session = Session()
+        self.enabled, self.ai_input, self.closing = True, False, False
+        self.snapshot, self.regions, self.future = None, [], None
+        self.corner, self.manual = None, None
+        self.valid_until, self.ready_at, self.last_probe = 0, 0, 0
+        self.checking = False
+        self.last_notice = ""
+        self.last_answer = None
+        self.last_review = ""
+        self.last_match = False
+        self.runtime, self.broker = Runtime(), AutomationBroker()
+        self.event.connect(self.receive)
+        self.overlay = CursorOverlay(settings)
+        pix = QPixmap(32, 32)
+        pix.fill(QColor("#234052"))
+        painter = QPainter(pix)
+        painter.setPen(QColor("#a2d5eb"))
+        painter.drawText(pix.rect(), 0x84, "Q")
+        painter.end()
+        self.tray = QSystemTrayIcon(QIcon(pix), self)
+        menu = QMenu()
+        self.status_action = menu.addAction("IDLE · DEMO")
+        self.status_action.setEnabled(False)
+        self.notice_action = menu.addAction("")
+        self.notice_action.setEnabled(False)
+        self.notice_action.setVisible(False)
+        menu.addAction("Настройки…", self.open_settings)
+        menu.addAction("Открыть учебную DEMO-страницу", self.open_demo)
+        menu.addAction("Включить / выключить", lambda: self.command("toggle"))
+        menu.addAction("Сброс / отмена", lambda: self.command("reset"))
+        menu.addAction("Сброс ручной области", self.clear_manual)
+        menu.addAction("Выход", app.quit)
+        self.tray.setContextMenu(menu)
+        self.menu = menu
+        self.tray.show()
+        self.hotkeys = Hotkeys(self.command)
+        app.installNativeEventFilter(self.hotkeys)
+        try:
+            self.hotkeys.configure(settings.hotkeys)
+        except Exception as error:
+            self.notify(str(error))
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(33)
+        self.dialog = None
+        self.paste_pending = False
+        self.paste_token = 0
+        self.clipboard_backup = None
+        self.update_status()
+        app.aboutToQuit.connect(self.close)
+
+    def notify(self, message):
+        self.last_notice = message
+        self.update_status()
+        self.overlay.until = 0
+        # No popups on hotkey commands. Details remain available in the tray tooltip.
+
+    def update_status(self):
+        text = f"{self.session.state} · {'DEMO' if self.settings.demo else self.settings.provider.upper()} · "
+        text += "AI INPUT" if self.ai_input else "NORMAL"
+        if not self.enabled:
+            text += " · OFF"
+        self.status_action.setText(text)
+        self.tray.setToolTip((text + ("\n" + self.last_notice if self.last_notice else ""))[:250])
+        self.notice_action.setText(self.last_notice)
+        self.notice_action.setVisible(bool(self.last_notice))
+
+    def reset(self, state=State.IDLE):
+        if self.future:
+            self.future.cancel()
+            self.future = None
+        generation = self.session.reset(state)
+        self.snapshot, self.regions, self.valid_until = None, [], 0
+        self.ai_input = False
+        self.paste_pending = False
+        self.paste_token += 1
+        self.overlay.until = 0
+        self.last_notice = ""
+        self.update_status()
+        return generation
+
+    def clear_manual(self):
+        self.manual, self.corner = None, None
+        self.reset()
+
+    def command(self, name):
+        if self.closing:
+            return
+        if name == "toggle":
+            try:
+                self.hotkeys.configure(self.settings.hotkeys, not self.enabled)
+                self.enabled = not self.enabled
+                self.reset()
+            except Exception as error:
+                self.notify(str(error))
+            return
+        if not self.enabled:
+            return
+        if name == "reset":
+            self.reset()
+        elif name in {"corner1", "corner2"}:
+            hwnd, point = win32.foreground(), win32.cursor()
+            if not win32.is_browser(hwnd):
+                self.notify("Наведите курсор на активный Chrome, Edge или Firefox")
+                return
+            if name == "corner1":
+                self.corner = (hwnd, point)
+                self.reset()
+            elif self.corner and self.corner[0] == hwnd:
+                x, y = self.corner[1]
+                self.manual = (
+                    hwnd,
+                    [min(x, point[0]), min(y, point[1]), abs(point[0] - x), abs(point[1] - y)],
+                )
+                self.reset()
+            else:
+                self.notify("Сначала задайте первый угол Ctrl+Shift+F8")
+                return
+            self.overlay.flash(self.settings.ready_color, text="Угол области задан", symbol="+")
+        elif name == "analyze":
+            self.start_analysis()
+        elif name == "mode":
+            self.ai_input = not self.ai_input
+            self.overlay.flash(
+                "#b4a0da" if self.ai_input else "#9caab4",
+                1.5,
+                text="AI INPUT включён" if self.ai_input else "Обычный ввод",
+                symbol="I" if self.ai_input else "N",
+            )
+            self.update_status()
+        elif name == "paste":
+            self.start_paste()
+
+    def start_analysis(self):
+        # Repeated hotkeys cancel the previous request. Only one network task remains active.
+        hwnd, point = win32.foreground(), win32.cursor()
+        generation = self.reset(State.CAPTURING)
+        if not win32.is_browser(hwnd):
+            self.receive(generation, "error", "Активное окно должно быть Chrome, Edge или Firefox")
+            return
+        manual = self.manual[1] if self.manual and self.manual[0] == hwnd else None
+        settings = self.settings.model_copy(deep=True)
+
+        async def work():
+            try:
+                snapshot = await asyncio.to_thread(
+                    self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual
+                )
+                image = None
+                if settings.image_enabled:
+                    if win32.foreground() != hwnd:
+                        raise RuntimeError("Активное окно изменилось до снимка")
+                    image = await asyncio.to_thread(
+                        capture_image, Rect(*snapshot["rect"]), settings.image_max_edge
+                    )
+                    if win32.foreground() != hwnd:
+                        raise RuntimeError("Активное окно изменилось во время снимка")
+                self.event.emit(generation, "analyzing", None)
+                if settings.demo:
+                    answer = demo_answer(snapshot)
+                elif settings.provider == "codex":
+                    async with self.runtime.analysis_lock:
+                        answer = await analyze_codex(settings, snapshot, image)
+                else:
+                    key = await asyncio.to_thread(api_key)
+                    if not key:
+                        raise RuntimeError("API-ключ отсутствует: откройте настройки")
+                    answer = await analyze(settings, key, snapshot, image)
+                check = await asyncio.to_thread(
+                    self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual, validate=True
+                )
+                if check["signature"] != snapshot["signature"]:
+                    self.event.emit(generation, "stale", None)
+                else:
+                    self.event.emit(generation, "result", (snapshot, answer))
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                self.event.emit(generation, "error", self.safe_error(error))
+
+        self.future = self.runtime.submit(work())
+
+    @staticmethod
+    def safe_error(error):
+        from openai import APIConnectionError, APIStatusError, APITimeoutError
+        from pydantic import ValidationError
+
+        if isinstance(error, APITimeoutError):
+            return "API: превышено время ожидания"
+        if isinstance(error, APIConnectionError):
+            return "API: ошибка соединения"
+        if isinstance(error, APIStatusError):
+            if error.status_code == 429 and error.code in {"credit_balance_exhausted", "insufficient_quota"}:
+                return "API: нет доступных кредитов. Выберите Codex для работы через подписку ChatGPT"
+            return (
+                f"API HTTP {error.status_code}: проверьте ключ, лимиты, модель и поддержку json_schema/Vision"
+            )
+        if isinstance(error, ValidationError):
+            return "Ответ модели не прошёл проверку структуры"
+        if isinstance(error, (RuntimeError, ValueError)):
+            # Only locally authored RuntimeErrors are shown. SDK payloads are handled above.
+            return str(error)[:180]
+        return "Не удалось выполнить операцию; проверьте настройки и UI Automation"
+
+    def receive(self, generation, kind, payload):
+        if kind == "probe_done":
+            self.checking = False
+            return
+        if self.closing or generation != self.session.generation:
+            return
+        if kind == "analyzing":
+            self.session.transition(generation, State.ANALYZING)
+        elif kind == "error":
+            self.session.transition(generation, State.ERROR)
+            self.regions, self.valid_until = [], 0
+            self.update_status()
+            self.notify(payload)
+            return
+        elif kind == "stale":
+            self.reset(State.STALE)
+        elif kind == "result":
+            snapshot, answer = payload
+            self.last_answer = answer
+            self.snapshot = snapshot
+            self.regions = map_answers(
+                answer, snapshot["nodes"], Rect(*snapshot["rect"]), self.settings.mapping_mode
+            )
+            self.last_review = hover_notice(answer, self.regions)
+            self.session.transition(generation, State.READY, answer)
+            self.valid_until = 0
+            self.ready_at = time.monotonic()
+            self.last_notice = self.last_review
+            self.overlay.flash(
+                self.settings.ready_color,
+                0.65,
+                text="",
+                symbol="",
+            )
+        elif kind == "validated":
+            self.valid_until = time.monotonic() + 0.35
+        elif kind == "paste_checked":
+            self.finish_paste(bool(payload))
+        self.update_status()
+
+    def tick(self):
+        now = time.monotonic()
+        ready = self.session.state in {State.READY, State.NEEDS_REVIEW}
+        if ready and self.snapshot:
+            if (
+                win32.foreground() != self.snapshot["hwnd"]
+                or now - self.ready_at > self.settings.result_ttl_seconds
+            ):
+                self.reset(State.STALE)
+            elif not self.checking and now - self.last_probe >= 0.25:
+                self.checking, self.last_probe = True, now
+                generation, snapshot = self.session.generation, self.snapshot
+
+                async def validate():
+                    try:
+                        fresh = await asyncio.to_thread(
+                            self.broker.call,
+                            "snapshot",
+                            hwnd=snapshot["hwnd"],
+                            point=snapshot["point"],
+                            manual=snapshot["manual"],
+                            validate=True,
+                        )
+                        self.event.emit(
+                            generation,
+                            "validated" if fresh["signature"] == snapshot["signature"] else "stale",
+                            None,
+                        )
+                    except Exception:
+                        self.event.emit(generation, "stale", None)
+
+                future = self.runtime.submit(validate())
+                # QObject signal ensures bookkeeping remains in GUI thread.
+                future.add_done_callback(lambda _: self.event.emit(-1, "probe_done", None))
+        point = win32.cursor()
+        match = (
+            self.session.state == State.READY
+            and now < self.valid_until
+            and any(
+                r.selected_by_model and r.mapping_confidence >= 0.99 and r.rect.contains(*point)
+                for r in self.regions
+            )
+        )
+        self.overlay.tick(
+            match, self.session.state == State.ANALYZING, self.settings.demo, self.settings.provider
+        )
+        self.last_match = match
+
+    def start_paste(self):
+        answer = self.session.answer
+        if (
+            not self.ai_input
+            or self.session.state != State.READY
+            or not answer
+            or not answer.text_answer
+            or not self.snapshot
+            or self.paste_pending
+            or self.clipboard_backup is not None
+        ):
+            self.notify("Вставка: нужны READY, текстовый ответ и AI INPUT")
+            return
+        self.paste_pending = True
+        self.paste_token += 1
+        self.paste_deadline = time.monotonic() + 2
+        self.wait_release(self.paste_token)
+
+    def wait_release(self, token):
+        if not self.paste_pending or token != self.paste_token:
+            return
+        # Do not synthesize Ctrl+V while the user's Shift/Ctrl/V are still held.
+        if any(win32.user.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x56, 0x5B, 0x5C)):
+            if time.monotonic() < self.paste_deadline:
+                QTimer.singleShot(25, lambda: self.wait_release(token))
+            else:
+                self.paste_pending = False
+                self.notify("Отпустите сочетание вставки и повторите")
+            return
+        if not self.snapshot:
+            self.paste_pending = False
+            return
+        snapshot, generation = self.snapshot, self.session.generation
+
+        async def check():
+            try:
+                focused = await asyncio.to_thread(self.broker.call, "focused", hwnd=snapshot["hwnd"])
+                self.event.emit(generation, "paste_checked", focused)
+            except Exception:
+                self.event.emit(generation, "paste_checked", False)
+
+        self.runtime.submit(check())
+
+    def finish_paste(self, focused):
+        self.paste_pending = False
+        if not focused or not self.snapshot or not self.ai_input or self.session.state != State.READY:
+            self.notify("Вставка отменена: выберите обычное текстовое поле браузера")
+            return
+        if win32.foreground() != self.snapshot["hwnd"]:
+            self.notify("Вставка отменена: фокус изменился")
+            return
+        if any(win32.user.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x56)):
+            self.notify("Вставка отменена: нажата клавиша модификатора")
+            return
+        clipboard = QApplication.clipboard()
+        backup = QMimeData()
+        original = clipboard.mimeData()
+        if original:
+            for fmt in original.formats():
+                backup.setData(fmt, original.data(fmt))
+        self.clipboard_backup = backup
+        self.inserted_text = self.session.answer.text_answer
+        try:
+            clipboard.setText(self.inserted_text)
+            win32.paste_keys(self.snapshot["hwnd"])
+        except Exception:
+            self.restore_clipboard()
+            self.notify("Не удалось вставить текст; проверьте поле вручную")
+            return
+        QTimer.singleShot(1000, self.restore_clipboard)
+        self.ai_input = False
+        self.update_status()
+
+    def restore_clipboard(self):
+        if self.clipboard_backup:
+            clipboard = QApplication.clipboard()
+            if clipboard.text() == self.inserted_text:
+                clipboard.setMimeData(self.clipboard_backup)
+            self.clipboard_backup = None
+
+    def open_demo(self):
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(__file__).parent / "resources" / "demo.html")))
+
+    def open_settings(self):
+        if self.dialog and self.dialog.isVisible():
+            self.dialog.raise_()
+            self.dialog.activateWindow()
+            return
+        self.dialog = SettingsDialog(self.settings, self.apply_settings, self.last_answer, self.last_review)
+        self.dialog.show()
+
+    def apply_settings(self, settings, key, delete_key):
+        import keyring
+
+        self.hotkeys.configure(settings.hotkeys, self.enabled)
+        try:
+            win32.set_autostart(settings.autostart)
+            if delete_key:
+                try:
+                    keyring.delete_password("AIQuizAssistant", "api")
+                except keyring.errors.PasswordDeleteError:
+                    pass
+            if key:
+                keyring.set_password("AIQuizAssistant", "api", key)
+            save_settings(settings)
+        except Exception:
+            self.hotkeys.configure(self.settings.hotkeys, self.enabled)
+            win32.set_autostart(self.settings.autostart)
+            raise
+        self.settings = settings
+        self.overlay.settings = settings
+        self.reset()
+
+    def close(self):
+        self.closing = True
+        self.timer.stop()
+        self.hotkeys.close()
+        self.reset()
+        self.restore_clipboard()
+        self.runtime.close()
+        self.broker.close()
+        self.overlay.close()
+        self.tray.hide()
