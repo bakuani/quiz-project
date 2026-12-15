@@ -14,10 +14,11 @@ from .codex_client import analyze_codex
 from .config import api_key, save_settings
 from .hotkeys import Hotkeys
 from .llm import analyze, demo_answer
-from .mapping import hover_notice, map_answers
+from .mapping import hover_notice, map_answers, same_question
 from .models import Rect, Session, State
 from .overlay import CursorOverlay
 from .settings_ui import SettingsDialog
+from .typing_mode import TypingMode
 
 
 class Runtime:
@@ -51,6 +52,7 @@ class Controller(QObject):
     def __init__(self, app, settings):
         super().__init__()
         self.app, self.settings = app, settings
+        self.typing = TypingMode()
         self.session = Session()
         self.enabled, self.ai_input, self.closing = True, False, False
         self.snapshot, self.regions, self.future = None, [], None
@@ -105,8 +107,7 @@ class Controller(QObject):
     def notify(self, message):
         self.last_notice = message
         self.update_status()
-        self.overlay.until = 0
-        # No popups on hotkey commands. Details remain available in the tray tooltip.
+        self.overlay.flash_error()
 
     def update_status(self):
         text = f"{self.session.state} · {'DEMO' if self.settings.demo else self.settings.provider.upper()} · "
@@ -122,13 +123,15 @@ class Controller(QObject):
         if self.future:
             self.future.cancel()
             self.future = None
+        if hasattr(self, "typing"):
+            self.typing.close()
         generation = self.session.reset(state)
         self.snapshot, self.regions, self.valid_until = None, [], 0
         self.ai_input = False
         self.paste_pending = False
         self.paste_token += 1
         self.overlay.until = 0
-        self.last_notice = ""
+        self.last_notice = "Вопрос или окно изменились. Повторите NumPad 1" if state == State.STALE else ""
         self.update_status()
         return generation
 
@@ -173,14 +176,13 @@ class Controller(QObject):
         elif name == "analyze":
             self.start_analysis()
         elif name == "mode":
-            self.ai_input = not self.ai_input
-            self.overlay.flash(
-                "#b4a0da" if self.ai_input else "#9caab4",
-                1.5,
-                text="AI INPUT включён" if self.ai_input else "Обычный ввод",
-                symbol="I" if self.ai_input else "N",
-            )
-            self.update_status()
+            if self.ai_input:
+                self.stop_typing()
+            elif self.session.state != State.READY or not self.session.answer.text_answer:
+                self.notify("Сначала получите текстовый ответ через NumPad 1")
+            elif self.snapshot:
+                self.typing.close()
+                self.check_editor(arm=True)
         elif name == "paste":
             self.start_paste()
 
@@ -222,10 +224,10 @@ class Controller(QObject):
                 check = await asyncio.to_thread(
                     self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual, validate=True
                 )
-                if check["signature"] != snapshot["signature"]:
+                if not same_question(snapshot, check, answer):
                     self.event.emit(generation, "stale", None)
                 else:
-                    self.event.emit(generation, "result", (snapshot, answer))
+                    self.event.emit(generation, "result", (check, answer))
             except asyncio.CancelledError:
                 raise
             except Exception as error:
@@ -270,7 +272,10 @@ class Controller(QObject):
             self.notify(payload)
             return
         elif kind == "stale":
+            failed_analysis = self.session.state == State.ANALYZING
             self.reset(State.STALE)
+            if failed_analysis:
+                self.overlay.flash_error()
         elif kind == "result":
             snapshot, answer = payload
             self.last_answer = answer
@@ -280,19 +285,67 @@ class Controller(QObject):
             )
             self.last_review = hover_notice(answer, self.regions)
             self.session.transition(generation, State.READY, answer)
-            self.valid_until = 0
+            self.valid_until = time.monotonic() + 1
             self.ready_at = time.monotonic()
             self.last_notice = self.last_review
-            self.overlay.flash(
-                self.settings.ready_color,
-                0.65,
-                text="",
-                symbol="",
-            )
+            if answer.text_answer:
+                self.last_notice = "Текст готов. Щёлкните в поле и нажмите NumPad 2"
+                if not any(n.get("editor") for n in snapshot["nodes"]):
+                    self.last_notice = (
+                        "Текст готов, поле не найдено. Выделите вопрос вместе с полем Ctrl+Shift+F8/F9"
+                    )
+            elif answer.selected_option_ids and not self.last_notice:
+                self.last_notice = f"Выбрано вариантов: {len(answer.selected_option_ids)}"
+            if (
+                self.last_review
+                or (answer.text_answer and not any(n.get("editor") for n in snapshot["nodes"]))
+                or not (answer.text_answer or answer.selected_option_ids)
+            ):
+                self.overlay.flash_error()
+            else:
+                self.overlay.flash(self.settings.ready_color, 0.65, text="", symbol="")
         elif kind == "validated":
-            self.valid_until = time.monotonic() + 0.35
+            if payload["signature"] != self.snapshot["signature"]:
+                self.snapshot = payload
+                self.regions = map_answers(
+                    self.session.answer, payload["nodes"], Rect(*payload["rect"]), self.settings.mapping_mode
+                )
+                self.last_notice = hover_notice(self.session.answer, self.regions)
+                if self.last_notice and not self.last_review:
+                    self.overlay.flash_error()
+                self.last_review = self.last_notice
+            self.valid_until = time.monotonic() + 1
+        elif kind == "editor":
+            serial, arm, identity = payload
+            if serial != self.typing.serial:
+                return
+            self.typing.checking = False
+            if arm:
+                if not identity or not self.snapshot or win32.foreground() != self.snapshot["hwnd"]:
+                    self.notify("Щёлкните в редактируемом поле ответа и снова нажмите NumPad 2")
+                    return
+                try:
+                    self.typing.arm(self.snapshot["hwnd"], identity, self.session.answer.text_answer)
+                except OSError:
+                    self.notify("Не удалось включить набор по клавишам")
+                    return
+                self.ai_input = True
+                self.last_notice = ""
+                self.overlay.flash("#b4a0da", 1.5)
+            else:
+                previous = self.typing.position
+                try:
+                    if not self.typing.flush(identity):
+                        self.stop_typing()
+                    elif self.typing.position > previous:
+                        self.ready_at = self.typing.checked
+                except (OSError, RuntimeError):
+                    self.stop_typing()
+                    self.notify("Редактор не принял ввод")
         elif kind == "paste_checked":
-            self.finish_paste(bool(payload))
+            token, identity = payload
+            if token == self.paste_token:
+                self.finish_paste(identity and identity == self.typing.target)
         self.update_status()
 
     def tick(self):
@@ -307,6 +360,7 @@ class Controller(QObject):
             elif not self.checking and now - self.last_probe >= 0.25:
                 self.checking, self.last_probe = True, now
                 generation, snapshot = self.session.generation, self.snapshot
+                answer = self.session.answer
 
                 async def validate():
                     try:
@@ -320,8 +374,8 @@ class Controller(QObject):
                         )
                         self.event.emit(
                             generation,
-                            "validated" if fresh["signature"] == snapshot["signature"] else "stale",
-                            None,
+                            "validated" if same_question(snapshot, fresh, answer) else "stale",
+                            fresh,
                         )
                     except Exception:
                         self.event.emit(generation, "stale", None)
@@ -329,6 +383,15 @@ class Controller(QObject):
                 future = self.runtime.submit(validate())
                 # QObject signal ensures bookkeeping remains in GUI thread.
                 future.add_done_callback(lambda _: self.event.emit(-1, "probe_done", None))
+        if self.ai_input:
+            if self.typing.cancelled:
+                self.stop_typing()
+            elif (
+                not self.paste_pending
+                and not self.typing.checking
+                and (self.typing.pending or now - self.typing.checked >= 0.12)
+            ):
+                self.check_editor()
         point = win32.cursor()
         match = (
             self.session.state == State.READY
@@ -343,6 +406,34 @@ class Controller(QObject):
         )
         self.last_match = match
 
+    def stop_typing(self):
+        self.typing.close()
+        self.paste_token += 1
+        self.paste_pending = self.ai_input = False
+        self.overlay.until = 0
+        self.update_status()
+
+    def focused_editor(self, snapshot):
+        return self.broker.call(
+            "focused",
+            hwnd=snapshot["hwnd"],
+            rect=snapshot["rect"],
+            editors=[n["id"] for n in snapshot["nodes"] if n.get("editor")],
+        )
+
+    def check_editor(self, arm=False):
+        self.typing.checking = True
+        generation, snapshot, serial = self.session.generation, self.snapshot, self.typing.serial
+
+        async def check():
+            try:
+                identity = await asyncio.to_thread(self.focused_editor, snapshot)
+            except Exception:
+                identity = False
+            self.event.emit(generation, "editor", (serial, arm, identity))
+
+        self.runtime.submit(check())
+
     def start_paste(self):
         answer = self.session.answer
         if (
@@ -355,6 +446,9 @@ class Controller(QObject):
             or self.clipboard_backup is not None
         ):
             self.notify("Вставка: нужны READY, текстовый ответ и AI INPUT")
+            return
+        if self.typing.pending:
+            self.notify("Дождитесь завершения текущего ввода")
             return
         self.paste_pending = True
         self.paste_token += 1
@@ -379,17 +473,17 @@ class Controller(QObject):
 
         async def check():
             try:
-                focused = await asyncio.to_thread(self.broker.call, "focused", hwnd=snapshot["hwnd"])
-                self.event.emit(generation, "paste_checked", focused)
+                focused = await asyncio.to_thread(self.focused_editor, snapshot)
+                self.event.emit(generation, "paste_checked", (token, focused))
             except Exception:
-                self.event.emit(generation, "paste_checked", False)
+                self.event.emit(generation, "paste_checked", (token, False))
 
         self.runtime.submit(check())
 
     def finish_paste(self, focused):
         self.paste_pending = False
         if not focused or not self.snapshot or not self.ai_input or self.session.state != State.READY:
-            self.notify("Вставка отменена: выберите обычное текстовое поле браузера")
+            self.notify("Вставка отменена: выберите поле ответа")
             return
         if win32.foreground() != self.snapshot["hwnd"]:
             self.notify("Вставка отменена: фокус изменился")
@@ -404,7 +498,7 @@ class Controller(QObject):
             for fmt in original.formats():
                 backup.setData(fmt, original.data(fmt))
         self.clipboard_backup = backup
-        self.inserted_text = self.session.answer.text_answer
+        self.inserted_text = self.session.answer.text_answer.replace("\r\n", "\n")[self.typing.position :]
         try:
             clipboard.setText(self.inserted_text)
             win32.paste_keys(self.snapshot["hwnd"])
@@ -413,8 +507,7 @@ class Controller(QObject):
             self.notify("Не удалось вставить текст; проверьте поле вручную")
             return
         QTimer.singleShot(1000, self.restore_clipboard)
-        self.ai_input = False
-        self.update_status()
+        self.stop_typing()
 
     def restore_clipboard(self):
         if self.clipboard_backup:

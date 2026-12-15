@@ -1,4 +1,4 @@
-"""Small typed Win32 boundary. No foreground activation or keyboard hook."""
+"""Small typed Win32 boundary. No foreground activation."""
 
 import ctypes as C
 import sys
@@ -153,6 +153,16 @@ def monitor_bounds(point):
 
 def paste_keys(expected_hwnd):
     """A single SendInput batch; clipboard is prepared by the GUI controller."""
+    _send(expected_hwnd, [(0x11, 0, 0), (0x56, 0, 0), (0x56, 0, 2), (0x11, 0, 2)])
+
+
+def type_text(expected_hwnd, text):
+    # Unicode packets bypass the keyboard layout. Never synthesize Enter or Tab.
+    units = memoryview(text.encode("utf-16-le")).cast("H")
+    _send(expected_hwnd, [(0, unit, flags) for unit in units for flags in (4, 6)])
+
+
+def _send(expected_hwnd, keys):
     if foreground() != expected_hwnd:
         raise RuntimeError("Browser focus changed")
 
@@ -183,17 +193,14 @@ def paste_keys(expected_hwnd):
         _fields_ = [("type", W.DWORD), ("u", UNION)]
 
     user.SendInput.argtypes = [W.UINT, C.POINTER(INPUT), C.c_int]
-    events = (INPUT * 4)(
-        *[
-            INPUT(type=1, u=UNION(ki=KEYBDINPUT(key, 0, flags, 0, 0)))
-            for key, flags in [(0x11, 0), (0x56, 0), (0x56, 2), (0x11, 2)]
-        ]
+    events = (INPUT * len(keys))(
+        *[INPUT(type=1, u=UNION(ki=KEYBDINPUT(key, scan, flags, 0, 0))) for key, scan, flags in keys]
     )
-    sent = user.SendInput(4, events, C.sizeof(INPUT))
-    if sent != 4:
-        # Release any possibly injected modifiers on a partial failure.
-        releases = (INPUT * 2)(events[2], events[3])
-        user.SendInput(2, releases, C.sizeof(INPUT))
+    sent = user.SendInput(len(keys), events, C.sizeof(INPUT))
+    if sent != len(keys):
+        if keys[0][0] == 0x11:
+            releases = (INPUT * 2)(events[2], events[3])
+            user.SendInput(2, releases, C.sizeof(INPUT))
         raise RuntimeError("SendInput rejected or partially sent; check field manually")
 
 

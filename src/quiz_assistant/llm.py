@@ -9,6 +9,11 @@ Return JSON matching the schema. For accessible options preserve their exact UIA
 When the question is incomplete, ambiguous, canvas-based or requires complex interactions,
 set requires_review=true. No automatic actions. Confidence is a subjective estimate.
 All schema fields are required. Text/numeric/long_text answers have empty options and selections.
+For checkboxes or "select all" questions evaluate every option independently, list every
+option once and include ALL correct IDs in selected_option_ids, even if already checked.
+For an essay, contenteditable or rich text editor, ignore formatting toolbar buttons and
+use long_text. Put the complete ready-to-type plain text in text_answer in the question's
+language, without Markdown, preamble or commentary. Never put the answer only in explanation.
 Choice answers have null text_answer. Explain briefly in the question's language."""
 
 

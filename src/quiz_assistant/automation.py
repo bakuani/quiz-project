@@ -20,6 +20,52 @@ def _rect(control):
 _ROOT_CACHE = {}
 
 
+def _editable(control):
+    kind = control.ControlTypeName
+    if kind not in {"EditControl", "DocumentControl", "GroupControl", "PaneControl", "CustomControl"}:
+        return False
+    if not getattr(control, "IsKeyboardFocusable", False) or control.IsPassword or not control.IsEnabled:
+        return False
+    role = (control.AriaRole or "").lower()
+    attrs = (control.AriaProperties or "").lower()
+    if "readonly=true" in attrs or "disabled=true" in attrs:
+        return False
+    value = getattr(control, "GetValuePattern", lambda: None)()
+    if value and value.IsReadOnly:
+        return False
+    if kind == "EditControl" or role in {"textbox", "searchbox"}:
+        return True
+    import uiautomation as auto
+
+    if "multiline=true" in attrs and control.GetPattern(auto.PatternId.TextEditPattern):
+        return True
+    legacy = control.GetLegacyIAccessiblePattern()
+    if legacy and legacy.Role == 42 and not legacy.State & 0x40:  # ROLE_SYSTEM_TEXT, not read-only
+        return True
+    # A normal document also exposes TextPattern. Require evidence of editability.
+    return bool(value and kind == "DocumentControl" and "multiline=true" in attrs)
+
+
+def _focused(auto, hwnd, rect=None, editors=None):
+    from .win32 import foreground
+
+    if not hwnd or foreground() != hwnd:
+        return False
+    field = auto.GetFocusedControl()
+    if not field or not field.HasKeyboardFocus or field.IsOffscreen or not _editable(field):
+        return False
+    if int(field.GetTopLevelControl().NativeWindowHandle) != hwnd:
+        return False
+    identity = str(field.GetRuntimeId())
+    if not identity or identity in {"None", "[]"}:
+        return False
+    if editors is not None and identity not in editors:
+        return False
+    if rect and not _rect(field).intersect(Rect(*rect)):
+        return False
+    return identity if foreground() == hwnd else False
+
+
 def _has_answer_controls(root):
     pending = [(root, 0)]
     visited = 0
@@ -37,6 +83,8 @@ def _has_answer_controls(root):
             "ComboBoxControl",
             "ListItemControl",
         }:
+            return True
+        if r.height >= 24 and _editable(node):
             return True
         if kind == "ButtonControl" and r.width >= 150 and 18 <= r.height <= 160:
             return True
@@ -120,14 +168,20 @@ def _snapshot(hwnd, point, manual=None, validate=False):
         if r.intersect(crop) and not control.IsOffscreen:
             name = control.Name[:4000]
             kind = control.ControlTypeName
-            if name or kind in {
-                "EditControl",
-                "ComboBoxControl",
-                "RadioButtonControl",
-                "CheckBoxControl",
-                "ButtonControl",
-                "ListItemControl",
-            }:
+            editor = _editable(control)
+            if (
+                editor
+                or name
+                or kind
+                in {
+                    "EditControl",
+                    "ComboBoxControl",
+                    "RadioButtonControl",
+                    "CheckBoxControl",
+                    "ButtonControl",
+                    "ListItemControl",
+                }
+            ):
                 node = {
                     "name": name,
                     "kind": kind,
@@ -135,6 +189,8 @@ def _snapshot(hwnd, point, manual=None, validate=False):
                     "id": str(control.GetRuntimeId()),
                     "ancestors": list(ancestors[-4:]),
                 }
+                if editor:
+                    node["editor"] = True
                 if kind in {"RadioButtonControl", "CheckBoxControl", "ListItemControl"}:
                     try:
                         element = control.Element.CurrentLabeledBy
@@ -148,6 +204,8 @@ def _snapshot(hwnd, point, manual=None, validate=False):
                         # Some browser providers omit the optional UIA label relationship.
                         pass
                 nodes.append(node)
+                if editor:
+                    return  # Typed text and formatting spans are not question content.
         parent = {
             "id": str(control.GetRuntimeId()),
             "kind": control.ControlTypeName,
@@ -188,19 +246,7 @@ def _serve(connection):
                 if operation == "snapshot":
                     result = _snapshot(**data)
                 elif operation == "focused":
-                    from .win32 import foreground
-
-                    focused = auto.GetFocusedControl()
-                    top = focused.GetTopLevelControl()
-                    result = (
-                        foreground() == data["hwnd"]
-                        and int(top.NativeWindowHandle) == data["hwnd"]
-                        and focused.ControlTypeName == "EditControl"
-                        and focused.IsKeyboardFocusable
-                        and focused.HasKeyboardFocus
-                        and not focused.IsPassword
-                        and focused.IsEnabled
-                    )
+                    result = _focused(auto, **data)
                 else:
                     raise RuntimeError("Unknown UIA operation")
                 connection.send((True, result))

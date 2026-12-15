@@ -109,3 +109,21 @@ def test_real_widget_one_pixel_overlap_keeps_both_choices():
     assert regions[0].rect.intersect(regions[1].rect) is None
     nodes[0]["rect"][3] = 75
     assert map_answers(answer, nodes, Rect(661, 109, 961, 681)) == []
+
+
+def test_multi_refresh_keeps_selected_rows_and_rejects_new_question():
+    from quiz_assistant.mapping import same_question
+
+    title = {"kind": "TextControl", "name": "Safe HTTP methods?"}
+    original = {"hwnd": 123, "nodes": [title, *rows()], "signature": "a"}
+    nodes = rows()
+    nodes[0]["name"] = "✓ HEAD"
+    nodes[1]["id"] = "new-id"
+    fresh = dict(original, signature="b", nodes=[title, *nodes, {"name": "Next", "kind": "ButtonControl"}])
+    assert same_question(original, fresh, http_answer())
+    assert sum(r.selected_by_model for r in map_answers(http_answer(), nodes, Rect(0, 0, 940, 460))) == 2
+    fresh["nodes"][0] = dict(title, name="Unsafe HTTP methods?")
+    assert not same_question(original, fresh, http_answer())
+    fresh["nodes"][0] = title
+    nodes[2]["name"] = "POST"
+    assert not same_question(original, fresh, http_answer())

@@ -146,25 +146,16 @@ def test_mode_signal_is_distinct_and_does_not_analyze():
     from quiz_assistant.controller import Controller
     from quiz_assistant.models import Session, State
 
-    flashes = []
+    notices = []
     owner = SimpleNamespace(
-        closing=False,
-        enabled=True,
-        ai_input=False,
-        session=Session(),
-        overlay=SimpleNamespace(flash=lambda *a, **kw: flashes.append((a, kw))),
-        update_status=lambda: None,
+        closing=False, enabled=True, ai_input=False, session=Session(), notify=notices.append
     )
     Controller.command(owner, "mode")
-    assert owner.ai_input and owner.session.state == State.IDLE
-    assert flashes[-1][0][0] == "#b4a0da"
-    assert flashes[-1][1]["text"] == "AI INPUT включён"
-    Controller.command(owner, "mode")
-    assert not owner.ai_input
-    assert flashes[-1][1]["text"] == "Обычный ввод"
+    assert not owner.ai_input and owner.session.state == State.IDLE
+    assert notices and "NumPad 1" in notices[0]
 
 
-def test_indicator_busy_and_error_have_text(qt_app):
+def test_indicator_busy_and_flash_have_no_text(qt_app):
     from quiz_assistant.config import Settings
     from quiz_assistant.overlay import CursorOverlay
 
@@ -178,6 +169,35 @@ def test_indicator_busy_and_error_have_text(qt_app):
         qt_app.processEvents()
         assert overlay.paint_text == ""
         assert overlay.paint_symbol == ""
+    finally:
+        overlay.close()
+
+
+def test_error_cross_matches_ring_and_expires(qt_app):
+    from quiz_assistant.config import Settings
+    from quiz_assistant.overlay import CursorOverlay
+
+    overlay = CursorOverlay(Settings())
+    try:
+        overlay.flash(overlay.settings.ready_color)
+        overlay.tick()
+        qt_app.processEvents()
+        ring = overlay.grab().toImage()
+        overlay.flash_error()
+        overlay.tick(match=True)
+        qt_app.processEvents()
+        cross = overlay.grab().toImage()
+        assert cross.size() == ring.size()
+        assert overlay.paint_symbol == "×" and not overlay.paint_text
+        assert overlay.paint_color == overlay.settings.ready_color
+        x, y = cross.width() // 2, cross.height() // 2
+        assert cross.pixelColor(x, y).alpha() > ring.pixelColor(x, y).alpha()
+        assert cross.pixelColor(x, 0).alpha() == 0
+        overlay.until = 0
+        overlay.tick()
+        assert not overlay.isVisible()
+        overlay.tick(match=True)
+        assert overlay.paint_color == overlay.settings.match_color and not overlay.paint_symbol
     finally:
         overlay.close()
 

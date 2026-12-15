@@ -49,12 +49,18 @@ class CursorOverlay(QWidget):
         self.color, self.until = color, time.monotonic() + duration
         self.text, self.symbol = "", ""
 
+    def flash_error(self):
+        self.flash(self.settings.ready_color, 3)
+        self.symbol = "×"
+
     def tick(self, match=False, busy=False, demo=False, provider="api"):
         self.busy = busy
         if busy:
             color = self.settings.ready_color
             self.paint_text = ""
             self.paint_symbol = ""
+        elif self.symbol == "×" and time.monotonic() < self.until:
+            color, self.paint_text, self.paint_symbol = self.color, "", self.symbol
         elif match:
             color, self.paint_text, self.paint_symbol = self.settings.match_color, "", ""
         elif time.monotonic() < self.until:
@@ -88,6 +94,9 @@ class CursorOverlay(QWidget):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         if getattr(self, "busy", False):
             painter.drawArc(circle, int(time.monotonic() * -240) % 360 * 16, 260 * 16)
+        elif getattr(self, "paint_symbol", "") == "×":
+            painter.drawLine(circle.topLeft(), circle.bottomRight())
+            painter.drawLine(circle.topRight(), circle.bottomLeft())
         else:
             painter.drawEllipse(circle)
 

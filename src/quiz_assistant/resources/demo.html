@@ -10,7 +10,7 @@ input,textarea,select{font:inherit}textarea{width:95%;min-height:110px}small{col
 <p>Запустите помощник в DEMO. Наведите мышь на вопрос и нажмите <b>NumPad 1</b> (NumLock включён).
 Синий контур — анализ завершён. Зелёный — вариант выбран моделью.</p>
 <p>Если область не определена, отметьте её противоположные углы <b>Ctrl+Shift+F8</b> и <b>Ctrl+Shift+F9</b>.
-Для текста: анализ → щелчок в поле → NumPad 2 → Ctrl+Shift+V, затем отпустите клавиши.</p>
+Для текста: анализ → щелчок в поле → NumPad 2 → печатайте любые буквы или нажмите Ctrl+Shift+V, затем отпустите клавиши.</p>
 <fieldset role="group" aria-labelledby="q1"><legend id="q1">DEMO-SINGLE · Столица Франции?</legend>
 <label><input type="radio" name="capital" aria-label="Берлин"> Берлин</label>
 <label><input type="radio" name="capital" aria-label="Париж"> Париж</label>
@@ -22,6 +22,11 @@ input,textarea,select{font:inherit}textarea{width:95%;min-height:110px}small{col
 <label><input type="checkbox" aria-label="5"> 5</label></fieldset>
 <fieldset role="group" aria-labelledby="q3"><legend id="q3">DEMO-TEXT · Объясните назначение HTTP</legend>
 <textarea aria-label="Ответ о HTTP" placeholder="Здесь можно вставить и отредактировать ответ"></textarea></fieldset>
+<fieldset role="group" aria-labelledby="rich"><legend id="rich">DEMO-TEXT · Объясните назначение HTTP в редакторе</legend>
+<div role="toolbar"><button onclick="document.execCommand('bold')"><b>Ж</b></button>
+<button onclick="document.execCommand('italic')"><i>К</i></button></div>
+<div contenteditable="true" role="textbox" aria-multiline="true" aria-label="Развёрнутый ответ"
+style="border:1px solid #abc;min-height:100px;padding:10px;white-space:pre-wrap"></div></fieldset>
 <fieldset role="group" aria-labelledby="q4"><legend id="q4">DEMO-NUMERIC · Сколько будет 6 × 7?</legend>
 <input type="text" inputmode="numeric" aria-label="Числовой ответ"><p><small>Обычное текстовое поле с числовой клавиатурой: 42.</small></p></fieldset>
 <fieldset role="group" aria-labelledby="q5"><legend id="q5">DEMO-DROPDOWN · Выберите язык программирования</legend>
