@@ -174,6 +174,7 @@ def _snapshot(hwnd, point, manual=None, validate=False):
                 or name
                 or kind
                 in {
+                    "ImageControl",
                     "EditControl",
                     "ComboBoxControl",
                     "RadioButtonControl",

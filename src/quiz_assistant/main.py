@@ -14,6 +14,30 @@ def main():
     from .config import load_settings
     from .controller import Controller
 
+    if "--local-smoke-test" in sys.argv:
+        import asyncio
+
+        from .config import Settings
+        from .local_model import LocalModel
+
+        async def check_local():
+            local = LocalModel()
+            try:
+                snapshot = {
+                    "nodes": [
+                        {"kind": "TextControl", "name": "Сколько будет 6 × 7? Только число."},
+                        {"kind": "EditControl", "name": "", "editor": True},
+                    ]
+                }
+                answer = await local.analyze(Settings(provider="local", demo=False), snapshot)
+                return 0 if answer.text_answer == "42" else 2
+            except Exception:
+                return 3
+            finally:
+                local.close()
+
+        sys.exit(asyncio.run(check_local()))
+
     app = QApplication(sys.argv)
     app.setApplicationName("AI Quiz Assistant")
     app.setQuitOnLastWindowClosed(False)

@@ -55,8 +55,8 @@ class Settings(BaseModel):
     @field_validator("provider")
     @classmethod
     def provider_name(cls, value):
-        if value not in {"api", "codex"}:
-            raise ValueError("provider: api or codex")
+        if value not in {"api", "codex", "local"}:
+            raise ValueError("provider: api, codex or local")
         return value
 
     @field_validator("base_url")

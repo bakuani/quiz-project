@@ -23,7 +23,8 @@ class SettingsDialog(QDialog):
         self.callback = apply_callback
         layout = QFormLayout(self)
         info = QLabel(
-            "DEMO — без сети. Codex — вход через ChatGPT, расход лимитов подписки.\nAPI и Codex отправляют текст/изображение вопроса в облако."
+            "LOCAL работает на этом компьютере без интернета. DEMO использует готовые примеры.\n"
+            "API и Codex отправляют текст и изображение вопроса в облако."
         )
         info.setWordWrap(True)
         layout.addRow(info)
@@ -31,6 +32,7 @@ class SettingsDialog(QDialog):
         self.demo.setChecked(settings.demo)
         layout.addRow(self.demo)
         self.provider = QComboBox()
+        self.provider.addItem("LOCAL — Qwen3-VL 4B на этом компьютере", "local")
         self.provider.addItem("Codex — подписка ChatGPT, без API-ключа", "codex")
         self.provider.addItem("OpenAI-compatible API — отдельный ключ", "api")
         self.provider.setCurrentIndex(self.provider.findData(settings.provider))

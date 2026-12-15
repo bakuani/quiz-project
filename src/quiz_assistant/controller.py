@@ -14,6 +14,7 @@ from .codex_client import analyze_codex
 from .config import api_key, save_settings
 from .hotkeys import Hotkeys
 from .llm import analyze, demo_answer
+from .local_model import LocalModel, needs_image
 from .mapping import hover_notice, map_answers, same_question
 from .models import Rect, Session, State
 from .overlay import CursorOverlay
@@ -64,6 +65,7 @@ class Controller(QObject):
         self.last_review = ""
         self.last_match = False
         self.runtime, self.broker = Runtime(), AutomationBroker()
+        self.local_model = LocalModel()
         self.event.connect(self.receive)
         self.overlay = CursorOverlay(settings)
         pix = QPixmap(32, 32)
@@ -202,17 +204,24 @@ class Controller(QObject):
                     self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual
                 )
                 image = None
-                if settings.image_enabled:
+                if settings.image_enabled and (settings.provider != "local" or needs_image(snapshot)):
                     if win32.foreground() != hwnd:
                         raise RuntimeError("Активное окно изменилось до снимка")
                     image = await asyncio.to_thread(
-                        capture_image, Rect(*snapshot["rect"]), settings.image_max_edge
+                        capture_image,
+                        Rect(*snapshot["rect"]),
+                        min(896, settings.image_max_edge)
+                        if settings.provider == "local"
+                        else settings.image_max_edge,
                     )
                     if win32.foreground() != hwnd:
                         raise RuntimeError("Активное окно изменилось во время снимка")
                 self.event.emit(generation, "analyzing", None)
                 if settings.demo:
                     answer = demo_answer(snapshot)
+                elif settings.provider == "local":
+                    async with self.runtime.analysis_lock:
+                        answer = await self.local_model.analyze(settings, snapshot, image)
                 elif settings.provider == "codex":
                     async with self.runtime.analysis_lock:
                         answer = await analyze_codex(settings, snapshot, image)
@@ -545,6 +554,13 @@ class Controller(QObject):
             self.hotkeys.configure(self.settings.hotkeys, self.enabled)
             win32.set_autostart(self.settings.autostart)
             raise
+        if self.settings.provider == "local" and (settings.demo or settings.provider != "local"):
+
+            async def release_local():
+                async with self.runtime.analysis_lock:
+                    await asyncio.to_thread(self.local_model.close)
+
+            self.runtime.submit(release_local())
         self.settings = settings
         self.overlay.settings = settings
         self.reset()
@@ -556,6 +572,7 @@ class Controller(QObject):
         self.reset()
         self.restore_clipboard()
         self.runtime.close()
+        self.local_model.close()
         self.broker.close()
         self.overlay.close()
         self.tray.hide()
