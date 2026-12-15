@@ -69,3 +69,65 @@ def test_rich_editor_and_readonly():
     field.AriaProperties = ""
     field.ControlTypeName = "DocumentControl"
     assert not _editable(field)
+
+
+def test_focus_accepts_writable_text_without_known_control_type(monkeypatch):
+    from quiz_assistant.automation import _focused
+
+    auto = pytest.importorskip("uiautomation")
+    monkeypatch.setattr(win32, "foreground", lambda: 42)
+    span = SimpleNamespace(GetAttributeValue=lambda attr: False)
+    pattern = SimpleNamespace(GetSelection=lambda: [span])
+    field = SimpleNamespace(
+        ControlTypeName="OtherControl",
+        IsKeyboardFocusable=True,
+        IsEnabled=True,
+        IsPassword=False,
+        AriaRole="",
+        AriaProperties="",
+        HasKeyboardFocus=True,
+        IsOffscreen=False,
+        GetPattern=lambda pid: pattern,
+        GetTopLevelControl=lambda: SimpleNamespace(NativeWindowHandle=42),
+        GetRuntimeId=lambda: [12, 13],
+    )
+    api = SimpleNamespace(GetFocusedControl=lambda: field, PatternId=auto.PatternId)
+    assert _focused(api, 42) == "[12, 13]"
+    assert not _focused(api, 43)
+    span.GetAttributeValue = lambda attr: True
+    assert not _focused(api, 42)
+    span.GetAttributeValue = lambda attr: False
+    field.IsPassword = True
+    assert not _focused(api, 42)
+
+
+def test_selection_reads_only_highlighted_text(monkeypatch):
+    from quiz_assistant.automation import _selection
+
+    monkeypatch.setattr(win32, "foreground", lambda: 15)
+    span = SimpleNamespace(GetText=lambda limit: " Вопрос ")
+    field = SimpleNamespace(
+        HasKeyboardFocus=True,
+        IsPassword=False,
+        ControlTypeName="DocumentControl",
+        GetTopLevelControl=lambda: SimpleNamespace(NativeWindowHandle=15),
+        GetParentControl=lambda: None,
+        GetPattern=lambda pid: SimpleNamespace(GetSelection=lambda: [span]),
+    )
+    api = SimpleNamespace(GetFocusedControl=lambda: field, PatternId=SimpleNamespace(TextPattern=1))
+    assert _selection(api, 15) == "Вопрос"
+    assert not _selection(api, 16)
+    field.IsPassword = True
+    assert not _selection(api, 15)
+    field.IsPassword = False
+    span.GetText = lambda limit: "a" * limit
+    assert not _selection(api, 15)
+
+
+def test_old_hotkeys_get_new_commands():
+    from quiz_assistant.config import Settings
+
+    old = Settings().hotkeys
+    del old["copy"], old["selection"]
+    migrated = Settings(hotkeys=old).hotkeys
+    assert migrated["selection"] == "NUMPAD4" and migrated["copy"] == "NUMPAD5"

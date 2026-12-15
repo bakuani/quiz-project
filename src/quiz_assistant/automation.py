@@ -20,9 +20,15 @@ def _rect(control):
 _ROOT_CACHE = {}
 
 
-def _editable(control):
+def _editable(control, *, focused=False):
     kind = control.ControlTypeName
-    if kind not in {"EditControl", "DocumentControl", "GroupControl", "PaneControl", "CustomControl"}:
+    if not focused and kind not in {
+        "EditControl",
+        "DocumentControl",
+        "GroupControl",
+        "PaneControl",
+        "CustomControl",
+    }:
         return False
     if not getattr(control, "IsKeyboardFocusable", False) or control.IsPassword or not control.IsEnabled:
         return False
@@ -33,11 +39,20 @@ def _editable(control):
     value = getattr(control, "GetValuePattern", lambda: None)()
     if value and value.IsReadOnly:
         return False
-    if kind == "EditControl" or role in {"textbox", "searchbox"}:
-        return True
     import uiautomation as auto
 
-    if "multiline=true" in attrs and control.GetPattern(auto.PatternId.TextEditPattern):
+    if focused:
+        text = control.GetPattern(auto.PatternId.TextPattern)
+        if text:
+            ranges = text.GetSelection()
+            # UIA_IsReadOnlyAttributeId. Missing or mixed values are not proof of writability.
+            if len(ranges) == 1:
+                readonly = ranges[0].GetAttributeValue(40015)
+                if isinstance(readonly, bool):
+                    return not readonly
+    if kind == "EditControl" or role in {"textbox", "searchbox"}:
+        return True
+    if (focused or "multiline=true" in attrs) and control.GetPattern(auto.PatternId.TextEditPattern):
         return True
     legacy = control.GetLegacyIAccessiblePattern()
     if legacy and legacy.Role == 42 and not legacy.State & 0x40:  # ROLE_SYSTEM_TEXT, not read-only
@@ -46,22 +61,41 @@ def _editable(control):
     return bool(value and kind == "DocumentControl" and "multiline=true" in attrs)
 
 
-def _focused(auto, hwnd, rect=None, editors=None):
+def _selection(auto, hwnd):
+    """Read only the explicit selection. Never fetch the entire note or clipboard."""
+    from .win32 import foreground
+
+    if not hwnd or foreground() != hwnd:
+        return ""
+    field = auto.GetFocusedControl()
+    if not field or not field.HasKeyboardFocus or int(field.GetTopLevelControl().NativeWindowHandle) != hwnd:
+        return ""
+    for _ in range(10):
+        if not field or field.IsPassword or field.ControlTypeName == "WindowControl":
+            break
+        pattern = field.GetPattern(auto.PatternId.TextPattern)
+        if pattern:
+            ranges = pattern.GetSelection()
+            if len(ranges) == 1:
+                text = ranges[0].GetText(8001)
+                if text.strip() and len(text) <= 8000 and foreground() == hwnd:
+                    return text.strip()
+        field = field.GetParentControl()
+    return ""
+
+
+def _focused(auto, hwnd):
     from .win32 import foreground
 
     if not hwnd or foreground() != hwnd:
         return False
     field = auto.GetFocusedControl()
-    if not field or not field.HasKeyboardFocus or field.IsOffscreen or not _editable(field):
+    if not field or not field.HasKeyboardFocus or field.IsOffscreen or not _editable(field, focused=True):
         return False
     if int(field.GetTopLevelControl().NativeWindowHandle) != hwnd:
         return False
     identity = str(field.GetRuntimeId())
     if not identity or identity in {"None", "[]"}:
-        return False
-    if editors is not None and identity not in editors:
-        return False
-    if rect and not _rect(field).intersect(Rect(*rect)):
         return False
     return identity if foreground() == hwnd else False
 
@@ -251,6 +285,8 @@ def _serve(connection):
                     result = _snapshot(**data)
                 elif operation == "focused":
                     result = _focused(auto, **data)
+                elif operation == "selection":
+                    result = _selection(auto, **data)
                 else:
                     raise RuntimeError("Unknown UIA operation")
                 connection.send((True, result))

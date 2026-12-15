@@ -40,7 +40,7 @@ def _label(node, nodes):
 
 def page_data(snapshot):
     lines, options = [], []
-    editor = False
+    editor = bool(snapshot.get("free_response"))
     nodes = snapshot["nodes"]
     explicit = any(n["kind"] in {RADIO, CHECK} for n in nodes)
     for node in nodes:

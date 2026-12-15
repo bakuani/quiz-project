@@ -42,14 +42,29 @@ class Settings(BaseModel):
             "toggle": "CTRL+SHIFT+F12",
             "corner1": "CTRL+SHIFT+F8",
             "corner2": "CTRL+SHIFT+F9",
+            "selection": "NUMPAD4",
+            "copy": "NUMPAD5",
         }
     )
 
     @field_validator("hotkeys")
     @classmethod
     def commands(cls, value):
-        if set(value) != {"analyze", "mode", "reset", "paste", "toggle", "corner1", "corner2"}:
-            raise ValueError("All seven hotkey commands must be configured")
+        for name, default in (("selection", "NUMPAD4"), ("copy", "NUMPAD5")):
+            if name not in value:
+                value[name] = "CTRL+SHIFT+" + default if default in value.values() else default
+        if set(value) != {
+            "analyze",
+            "mode",
+            "reset",
+            "paste",
+            "toggle",
+            "corner1",
+            "corner2",
+            "selection",
+            "copy",
+        }:
+            raise ValueError("All hotkey commands must be configured")
         return value
 
     @field_validator("provider")

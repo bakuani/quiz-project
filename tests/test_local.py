@@ -128,3 +128,13 @@ async def test_local_never_uses_external_url_or_redirect(monkeypatch):
     with pytest.raises(RuntimeError, match="LOCAL"):
         await model.analyze(LOCAL, CHOICE)
     assert calls == ["http://127.0.0.1:12345/api/chat"]
+
+
+def test_free_response_needs_no_source_editor():
+    text = {"free_response": True, "nodes": [{"kind": "TextControl", "name": "Опишите HTTP"}]}
+    assert not needs_image(text)
+    assert request_body(LOCAL, text, None)["format"]["required"] == ["text"]
+    assert decode(text, result(text="Пример")).text_answer == "Пример"
+    crop = {"free_response": True, "nodes": []}
+    assert needs_image(crop)
+    assert request_body(LOCAL, crop, "png")["format"]["required"] == ["text"]

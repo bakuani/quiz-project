@@ -158,8 +158,8 @@ class Controller(QObject):
             self.reset()
         elif name in {"corner1", "corner2"}:
             hwnd, point = win32.foreground(), win32.cursor()
-            if not win32.is_browser(hwnd):
-                self.notify("Наведите курсор на активный Chrome, Edge или Firefox")
+            if not hwnd or not win32.window_rect(hwnd).contains(*point):
+                self.notify("Укажите угол в активном окне")
                 return
             if name == "corner1":
                 self.corner = (hwnd, point)
@@ -175,8 +175,19 @@ class Controller(QObject):
                 self.notify("Сначала задайте первый угол Ctrl+Shift+F8")
                 return
             self.overlay.flash(self.settings.ready_color, text="Угол области задан", symbol="+")
-        elif name == "analyze":
-            self.start_analysis()
+        elif name in {"analyze", "selection"}:
+            self.start_analysis(selection=name == "selection")
+        elif name == "copy":
+            answer = self.session.answer
+            if self.session.state != State.READY or not answer or not answer.text_answer:
+                self.notify("Нет готового текстового ответа")
+                return
+            self.stop_typing()
+            self.restore_clipboard()
+            QApplication.clipboard().setText(answer.text_answer)
+            self.last_notice = "Ответ скопирован. Вставьте его через Ctrl+V"
+            self.overlay.flash(self.settings.ready_color)
+            self.update_status()
         elif name == "mode":
             if self.ai_input:
                 self.stop_typing()
@@ -188,23 +199,58 @@ class Controller(QObject):
         elif name == "paste":
             self.start_paste()
 
-    def start_analysis(self):
+    def start_analysis(self, selection=False):
         # Repeated hotkeys cancel the previous request. Only one network task remains active.
         hwnd, point = win32.foreground(), win32.cursor()
         generation = self.reset(State.CAPTURING)
-        if not win32.is_browser(hwnd):
-            self.receive(generation, "error", "Активное окно должно быть Chrome, Edge или Firefox")
-            return
         manual = self.manual[1] if self.manual and self.manual[0] == hwnd else None
         settings = self.settings.model_copy(deep=True)
+        desktop_crop = not selection and not win32.is_browser(hwnd)
+        if desktop_crop and not manual:
+            self.receive(generation, "error", "Выделите вопрос и нажмите NumPad 4 или задайте границы F8/F9")
+            return
 
         async def work():
             try:
-                snapshot = await asyncio.to_thread(
-                    self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual
-                )
+                if selection:
+                    text = await asyncio.to_thread(self.broker.call, "selection", hwnd=hwnd)
+                    if not text:
+                        raise RuntimeError("Выделите текст вопроса (до 8000 знаков) и нажмите NumPad 4")
+                    snapshot = {
+                        "hwnd": hwnd,
+                        "point": [0, 0],
+                        "rect": [0, 0, 1, 1],
+                        "nodes": [{"kind": "TextControl", "name": text, "rect": [0, 0, 1, 1]}],
+                    }
+                elif desktop_crop:
+                    if not settings.image_enabled:
+                        raise RuntimeError("Включите снимки или выделите текст и нажмите NumPad 4")
+                    crop = Rect(*manual).intersect(win32.window_rect(hwnd))
+                    if not crop or min(crop.width, crop.height) < 20:
+                        raise RuntimeError("Задайте область вопроса заново")
+                    snapshot = {
+                        "hwnd": hwnd,
+                        "point": point,
+                        "nodes": [],
+                        "rect": [crop.x, crop.y, crop.width, crop.height],
+                    }
+                else:
+                    snapshot = await asyncio.to_thread(
+                        self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual
+                    )
+                if selection or desktop_crop:
+                    snapshot["free_response"] = True
+                    settings.instructions += (
+                        "\nReturn a complete plain-text answer in text."
+                        if settings.provider == "local"
+                        else "\nReturn a complete plain-text long_text answer in text_answer, with no options."
+                    )
                 image = None
-                if settings.image_enabled and (settings.provider != "local" or needs_image(snapshot)):
+                if (
+                    not selection
+                    and settings.image_enabled
+                    and (settings.provider != "local" or needs_image(snapshot))
+                ):
                     if win32.foreground() != hwnd:
                         raise RuntimeError("Активное окно изменилось до снимка")
                     image = await asyncio.to_thread(
@@ -233,6 +279,11 @@ class Controller(QObject):
                     if not key:
                         raise RuntimeError("API-ключ отсутствует: откройте настройки")
                     answer = await analyze(settings, key, snapshot, image)
+                if answer.text_answer:
+                    self.event.emit(generation, "result", (snapshot, answer))
+                    return
+                if snapshot.get("free_response"):
+                    raise RuntimeError("Модель не вернула текстовый ответ")
                 check = await asyncio.to_thread(
                     self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual, validate=True
                 )
@@ -303,18 +354,12 @@ class Controller(QObject):
             self.ready_at = time.monotonic()
             self.last_notice = self.last_review
             if answer.text_answer:
-                self.last_notice = "Текст готов. Щёлкните в поле и нажмите NumPad 2"
-                if not any(n.get("editor") for n in snapshot["nodes"]):
-                    self.last_notice = (
-                        "Текст готов, поле не найдено. Выделите вопрос вместе с полем Ctrl+Shift+F8/F9"
-                    )
+                self.last_notice = (
+                    "Текст готов. Щёлкните в поле и нажмите NumPad 2 или скопируйте через NumPad 5"
+                )
             elif answer.selected_option_ids and not self.last_notice:
                 self.last_notice = f"Выбрано вариантов: {len(answer.selected_option_ids)}"
-            if (
-                self.last_review
-                or (answer.text_answer and not any(n.get("editor") for n in snapshot["nodes"]))
-                or not (answer.text_answer or answer.selected_option_ids)
-            ):
+            if self.last_review or not (answer.text_answer or answer.selected_option_ids):
                 self.overlay.flash_error()
             else:
                 self.overlay.flash(self.settings.ready_color, 0.65, text="", symbol="")
@@ -330,16 +375,16 @@ class Controller(QObject):
                 self.last_review = self.last_notice
             self.valid_until = time.monotonic() + 1
         elif kind == "editor":
-            serial, arm, identity = payload
+            serial, arm, hwnd, identity = payload
             if serial != self.typing.serial:
                 return
             self.typing.checking = False
             if arm:
-                if not identity or not self.snapshot or win32.foreground() != self.snapshot["hwnd"]:
-                    self.notify("Щёлкните в редактируемом поле ответа и снова нажмите NumPad 2")
+                if not identity or not self.snapshot or win32.foreground() != hwnd:
+                    self.notify("Поле не распознано. NumPad 5 копирует ответ для вставки через Ctrl+V")
                     return
                 try:
-                    self.typing.arm(self.snapshot["hwnd"], identity, self.session.answer.text_answer)
+                    self.typing.arm(hwnd, identity, self.session.answer.text_answer)
                 except OSError:
                     self.notify("Не удалось включить набор по клавишам")
                     return
@@ -366,10 +411,12 @@ class Controller(QObject):
         now = time.monotonic()
         ready = self.session.state in {State.READY, State.NEEDS_REVIEW}
         if ready and self.snapshot:
-            if (
-                win32.foreground() != self.snapshot["hwnd"]
-                or now - self.ready_at > self.settings.result_ttl_seconds
-            ):
+            if now - self.ready_at > self.settings.result_ttl_seconds:
+                self.reset(State.STALE)
+            elif self.session.answer.text_answer:
+                if self.ai_input and win32.foreground() != self.typing.hwnd:
+                    self.stop_typing()
+            elif win32.foreground() != self.snapshot["hwnd"]:
                 self.reset(State.STALE)
             elif not self.checking and now - self.last_probe >= 0.25:
                 self.checking, self.last_probe = True, now
@@ -427,24 +474,17 @@ class Controller(QObject):
         self.overlay.until = 0
         self.update_status()
 
-    def focused_editor(self, snapshot):
-        return self.broker.call(
-            "focused",
-            hwnd=snapshot["hwnd"],
-            rect=snapshot["rect"],
-            editors=[n["id"] for n in snapshot["nodes"] if n.get("editor")],
-        )
-
     def check_editor(self, arm=False):
         self.typing.checking = True
-        generation, snapshot, serial = self.session.generation, self.snapshot, self.typing.serial
+        generation, serial = self.session.generation, self.typing.serial
+        hwnd = win32.foreground() if arm else self.typing.hwnd
 
         async def check():
             try:
-                identity = await asyncio.to_thread(self.focused_editor, snapshot)
+                identity = await asyncio.to_thread(self.broker.call, "focused", hwnd=hwnd)
             except Exception:
                 identity = False
-            self.event.emit(generation, "editor", (serial, arm, identity))
+            self.event.emit(generation, "editor", (serial, arm, hwnd, identity))
 
         self.runtime.submit(check())
 
@@ -483,11 +523,11 @@ class Controller(QObject):
         if not self.snapshot:
             self.paste_pending = False
             return
-        snapshot, generation = self.snapshot, self.session.generation
+        hwnd, generation = self.typing.hwnd, self.session.generation
 
         async def check():
             try:
-                focused = await asyncio.to_thread(self.focused_editor, snapshot)
+                focused = await asyncio.to_thread(self.broker.call, "focused", hwnd=hwnd)
                 self.event.emit(generation, "paste_checked", (token, focused))
             except Exception:
                 self.event.emit(generation, "paste_checked", (token, False))
@@ -499,7 +539,7 @@ class Controller(QObject):
         if not focused or not self.snapshot or not self.ai_input or self.session.state != State.READY:
             self.notify("Вставка отменена: выберите поле ответа")
             return
-        if win32.foreground() != self.snapshot["hwnd"]:
+        if win32.foreground() != self.typing.hwnd:
             self.notify("Вставка отменена: фокус изменился")
             return
         if any(win32.user.GetAsyncKeyState(k) & 0x8000 for k in (0x10, 0x11, 0x12, 0x56)):
@@ -515,7 +555,7 @@ class Controller(QObject):
         self.inserted_text = self.session.answer.text_answer.replace("\r\n", "\n")[self.typing.position :]
         try:
             clipboard.setText(self.inserted_text)
-            win32.paste_keys(self.snapshot["hwnd"])
+            win32.paste_keys(self.typing.hwnd)
         except Exception:
             self.restore_clipboard()
             self.notify("Не удалось вставить текст; проверьте поле вручную")
