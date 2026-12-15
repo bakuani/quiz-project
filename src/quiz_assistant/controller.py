@@ -175,8 +175,8 @@ class Controller(QObject):
                 self.notify("Сначала задайте первый угол Ctrl+Shift+F8")
                 return
             self.overlay.flash(self.settings.ready_color, text="Угол области задан", symbol="+")
-        elif name in {"analyze", "selection"}:
-            self.start_analysis(selection=name == "selection")
+        elif name in {"analyze", "selection", "choices"}:
+            self.start_analysis(selection=name == "selection", choices=name == "choices")
         elif name == "copy":
             answer = self.session.answer
             if self.session.state != State.READY or not answer or not answer.text_answer:
@@ -199,20 +199,23 @@ class Controller(QObject):
         elif name == "paste":
             self.start_paste()
 
-    def start_analysis(self, selection=False):
+    def start_analysis(self, selection=False, choices=False):
         # Repeated hotkeys cancel the previous request. Only one network task remains active.
         hwnd, point = win32.foreground(), win32.cursor()
         generation = self.reset(State.CAPTURING)
         manual = self.manual[1] if self.manual and self.manual[0] == hwnd else None
         settings = self.settings.model_copy(deep=True)
-        desktop_crop = not selection and not win32.is_browser(hwnd)
+        desktop_crop = not (selection or choices) and not win32.is_browser(hwnd)
         if desktop_crop and not manual:
             self.receive(generation, "error", "Выделите вопрос и нажмите NumPad 4 или задайте границы F8/F9")
             return
 
         async def work():
             try:
-                if selection:
+                if choices:
+                    snapshot = await asyncio.to_thread(self.broker.call, "choices", hwnd=hwnd)
+                    settings.instructions += "\nAnswer this choice question. Select all correct options when multiple answers are requested."
+                elif selection:
                     text = await asyncio.to_thread(self.broker.call, "selection", hwnd=hwnd)
                     if not text:
                         raise RuntimeError("Выделите текст вопроса (до 8000 знаков) и нажмите NumPad 4")
@@ -248,6 +251,7 @@ class Controller(QObject):
                 image = None
                 if (
                     not selection
+                    and not choices
                     and settings.image_enabled
                     and (settings.provider != "local" or needs_image(snapshot))
                 ):
@@ -279,13 +283,20 @@ class Controller(QObject):
                     if not key:
                         raise RuntimeError("API-ключ отсутствует: откройте настройки")
                     answer = await analyze(settings, key, snapshot, image)
+                if choices and not answer.selected_option_ids:
+                    raise RuntimeError("Не удалось определить варианты. Повторите выделение или NumPad 1")
                 if answer.text_answer:
                     self.event.emit(generation, "result", (snapshot, answer))
                     return
                 if snapshot.get("free_response"):
                     raise RuntimeError("Модель не вернула текстовый ответ")
                 check = await asyncio.to_thread(
-                    self.broker.call, "snapshot", hwnd=hwnd, point=point, manual=manual, validate=True
+                    self.broker.call,
+                    "choices" if choices else "snapshot",
+                    hwnd=hwnd,
+                    point=snapshot["point"],
+                    manual=snapshot["manual"],
+                    validate=True,
                 )
                 if not same_question(snapshot, check, answer):
                     self.event.emit(generation, "stale", None)
@@ -427,7 +438,7 @@ class Controller(QObject):
                     try:
                         fresh = await asyncio.to_thread(
                             self.broker.call,
-                            "snapshot",
+                            "choices" if snapshot.get("selected_choices") else "snapshot",
                             hwnd=snapshot["hwnd"],
                             point=snapshot["point"],
                             manual=snapshot["manual"],

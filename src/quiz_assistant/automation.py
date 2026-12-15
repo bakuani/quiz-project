@@ -61,7 +61,7 @@ def _editable(control, *, focused=False):
     return bool(value and kind == "DocumentControl" and "multiline=true" in attrs)
 
 
-def _selection(auto, hwnd):
+def _selection(auto, hwnd, *, with_range=False):
     """Read only the explicit selection. Never fetch the entire note or clipboard."""
     from .win32 import foreground
 
@@ -79,7 +79,7 @@ def _selection(auto, hwnd):
             if len(ranges) == 1:
                 text = ranges[0].GetText(8001)
                 if text.strip() and len(text) <= 8000 and foreground() == hwnd:
-                    return text.strip()
+                    return ranges[0].Clone() if with_range else text.strip()
         field = field.GetParentControl()
     return ""
 
@@ -274,6 +274,7 @@ def _serve(connection):
     dpi_awareness()
     import uiautomation as auto
 
+    selected_range = None
     with auto.UIAutomationInitializerInThread():
         while True:
             try:
@@ -281,7 +282,15 @@ def _serve(connection):
             except EOFError:
                 return
             try:
-                if operation == "snapshot":
+                if operation == "choices":
+                    from .selected_choices import selected_snapshot
+
+                    if not data.get("validate"):
+                        selected_range = _selection(auto, data["hwnd"], with_range=True)
+                    result = selected_snapshot(selected_range, **data)
+                elif operation == "snapshot":
+                    if not data.get("validate"):
+                        selected_range = None
                     result = _snapshot(**data)
                 elif operation == "focused":
                     result = _focused(auto, **data)
@@ -291,6 +300,9 @@ def _serve(connection):
                     raise RuntimeError("Unknown UIA operation")
                 connection.send((True, result))
             except Exception:
+                if operation == "choices":
+                    connection.send((False, "Выделите вопрос со всеми вариантами и нажмите NumPad 6"))
+                    continue
                 if operation == "snapshot" and data.get("manual"):
                     # Vision-only fallback: no UIA geometry is claimed as verified.
                     try:
