@@ -9,6 +9,17 @@ from quiz_assistant.mapping import map_answers
 from quiz_assistant.models import Rect
 
 LOCAL = Settings(provider="local", demo=False)
+
+
+def test_default_code_language_shared_by_providers():
+    from quiz_assistant import codex_client, llm
+
+    prompt = request_body(LOCAL, TEXT, None)["messages"][0]["content"]
+    assert "use Java by default" in llm.CODE_LANGUAGE
+    for system in (prompt, llm.SYSTEM, codex_client.SYSTEM):
+        assert llm.CODE_LANGUAGE in system
+
+
 CHOICE = {
     "nodes": [
         {"name": "Безопасные методы?", "kind": "TextControl"},
