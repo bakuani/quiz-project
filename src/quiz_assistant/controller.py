@@ -216,7 +216,10 @@ class Controller(QObject):
                     )
                     if win32.foreground() != hwnd:
                         raise RuntimeError("Активное окно изменилось во время снимка")
-                self.event.emit(generation, "analyzing", None)
+                mode = None
+                if settings.provider == "local" and not settings.demo:
+                    mode = "LOCAL · анализ изображения" if image else "LOCAL · анализ текста"
+                self.event.emit(generation, "analyzing", mode)
                 if settings.demo:
                     answer = demo_answer(snapshot)
                 elif settings.provider == "local":
@@ -274,6 +277,8 @@ class Controller(QObject):
             return
         if kind == "analyzing":
             self.session.transition(generation, State.ANALYZING)
+            if payload:
+                self.last_notice = payload
         elif kind == "error":
             self.session.transition(generation, State.ERROR)
             self.regions, self.valid_until = [], 0

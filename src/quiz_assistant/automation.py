@@ -108,7 +108,7 @@ def _snapshot(hwnd, point, manual=None, validate=False):
     # Prefer the nearest semantic group with enough room for one question.
     # Never silently promote to the whole browser/document.
     semantic = root is not None
-    if not validate:
+    if not validate and not manual:
         root = auto.ControlFromPoint(*point)
         for _ in range(9):
             if not root:
@@ -130,6 +130,9 @@ def _snapshot(hwnd, point, manual=None, validate=False):
         if not crop or crop.width < 20 or crop.height < 20:
             raise RuntimeError("Invalid manual region")
         if not validate:
+            # The pointer may be outside the marked region after setting the corners.
+            # Start inside it and stop at the first ancestor covering the whole crop.
+            root = auto.ControlFromPoint(crop.x + crop.width // 2, crop.y + crop.height // 2)
             while root and _rect(root).intersect(crop) != crop:
                 root = root.GetParentControl()
             root = root or auto.ControlFromHandle(hwnd)

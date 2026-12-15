@@ -50,11 +50,48 @@ def test_local_editor():
 
 def test_local_image():
     assert needs_image({"nodes": []})
-    assert needs_image(dict(CHOICE, manual=[0, 0, 320, 200]))
+    assert not needs_image(dict(CHOICE, manual=[0, 0, 320, 200]))
     assert needs_image({"nodes": [*CHOICE["nodes"], {"kind": "ImageControl", "name": ""}]})
     body = request_body(LOCAL, {"nodes": []}, "png")
     assert body["messages"][1]["images"] == ["png"]
     assert decode({"nodes": []}, result(selected=[], text="42")).text_answer == "42"
+
+
+def test_manual_radio_uses_compact_choice_and_ignores_navigation():
+    snapshot = {
+        "manual": [0, 0, 500, 250],
+        "nodes": [
+            {"kind": "TextControl", "name": "Столица Франции?", "rect": [10, 10, 200, 25]},
+            {"kind": "RadioButtonControl", "name": "Рим", "rect": [10, 50, 15, 15]},
+            {"kind": "RadioButtonControl", "name": "", "rect": [10, 95, 15, 15]},
+            {"kind": "TextControl", "name": "Париж", "rect": [36, 92, 120, 22]},
+            {"kind": "ButtonControl", "name": "Далее", "rect": [10, 140, 200, 50]},
+            {"kind": "ImageControl", "name": "", "rect": [10, 200, 16, 16]},
+        ],
+    }
+    assert not needs_image(snapshot)
+    body = request_body(LOCAL, snapshot, None)
+    assert body["format"]["properties"]["choice"]["enum"] == ["1", "2"]
+    assert body["options"]["num_predict"] <= 24
+    assert "images" not in body["messages"][1]
+    answer = decode(snapshot, result(choice="2"))
+    assert answer.options[1].text == "Париж" and answer.selected_option_ids == ["1"]
+    snapshot["nodes"].append({"kind": "RadioButtonControl", "name": "", "rect": [10, 180, 15, 15]})
+    assert needs_image(snapshot)
+
+
+async def test_timeout_stops_local_worker(monkeypatch):
+    model = LocalModel()
+    stopped = []
+
+    async def start(client):
+        raise TimeoutError
+
+    monkeypatch.setattr(model, "start", start)
+    monkeypatch.setattr(model, "close", lambda: stopped.append(True))
+    with pytest.raises(RuntimeError, match="40"):
+        await model.analyze(LOCAL, CHOICE)
+    assert stopped
 
 
 @pytest.mark.parametrize(
